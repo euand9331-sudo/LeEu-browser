@@ -1,13 +1,114 @@
+"""
+LeEu Browser - Ultimate Open Source Edition
+License: MIT (Publicly allowed for use, modification, and distribution)
+Features: Privacy Shield, Incognito, Snapshots, Panel, Unified Header
+"""
+
 import sys
 import os
-from PyQt6.QtCore import QUrl, Qt
+import json
+import datetime
+
+from PyQt6.QtCore import QUrl, Qt, QSize, QPropertyAnimation, QEasingCurve, QPoint, QTimer, QRect
+from PyQt6.QtWebEngineWidgets import QWebEngineView
+from PyQt6.QtWebEngineCore import (QWebEngineProfile, QWebEngineDownloadRequest,
+                                   QWebEngineUrlRequestInterceptor, QWebEngineSettings)
+from PyQt6.QtGui import QAction, QIcon, QFont, QCursor, QPixmap, QColor
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QToolBar, QLineEdit,
                              QTabBar, QStackedWidget, QWidget, QVBoxLayout,
-                             QHBoxLayout, QToolButton, QSizePolicy, QDialog,
-                             QLabel, QPushButton)
-from PyQt6.QtGui import QAction, QKeySequence
-from PyQt6.QtWebEngineWidgets import QWebEngineView
-from PyQt6.QtWebEngineCore import QWebEngineProfile
+                             QHBoxLayout, QToolButton, QDialog, QLabel,
+                             QPushButton, QScrollArea, QProgressBar, QFileDialog,
+                             QGridLayout, QInputDialog, QMenu, QComboBox,
+                             QGraphicsOpacityEffect, QTextEdit, QListWidget, QFrame,
+                             QColorDialog, QCheckBox, QTabWidget)
+
+# --- STORAGE ---
+SESSION_FILE = "leeu_session.json"
+SHORTCUTS_FILE = "leeu_shortcuts.json"
+HISTORY_FILE = "leeu_history.json"
+BOOKMARKS_FILE = "leeu_bookmarks.json"
+
+
+class PrivacyShield(QWebEngineUrlRequestInterceptor):
+    def __init__(self, parent):
+        super().__init__()
+        self.parent = parent
+        self.blocked_domains = ["doubleclick.net", "googlesyndication.com", "googleadservices.com", "adnxs.com"]
+
+    def interceptRequest(self, info):
+        url = info.requestUrl().toString()
+        for domain in self.blocked_domains:
+            if domain in url:
+                info.block(True)
+                self.parent.blocked_count += 1
+                return
+
+
+class NewTabPage(QWidget):
+    def __init__(self, parent_browser):
+        super().__init__()
+        self.parent_browser = parent_browser
+        self.shortcuts = []
+        self.load_shortcuts()
+        self.init_ui()
+
+    def init_ui(self):
+        self.main_layout = QVBoxLayout(self)
+        self.main_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.update_background("#f0f2f5", "#c9d6ff")
+
+        title = QLabel("LeEu")
+        title.setStyleSheet(
+            "font-size: 80px; font-weight: bold; color: #4285F4; background: transparent; font-family: 'Segoe UI';")
+        self.main_layout.addWidget(title, alignment=Qt.AlignmentFlag.AlignCenter)
+
+        self.grid_widget = QWidget()
+        self.grid_layout = QGridLayout(self.grid_widget)
+        self.grid_layout.setSpacing(25)
+        self.main_layout.addWidget(self.grid_widget, alignment=Qt.AlignmentFlag.AlignCenter)
+        self.refresh_shortcuts()
+
+    def update_background(self, col1, col2):
+        self.setStyleSheet(
+            f"NewTabPage {{ background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 {col1}, stop:1 {col2}); }}")
+
+    def refresh_shortcuts(self):
+        for i in reversed(range(self.grid_layout.count())):
+            if self.grid_layout.itemAt(i).widget(): self.grid_layout.itemAt(i).widget().setParent(None)
+        for i, (name, url) in enumerate(self.shortcuts):
+            btn = QPushButton(name)
+            btn.setFixedSize(110, 110)
+            btn.setStyleSheet(
+                "QPushButton { background: white; border-radius: 20px; border: 1px solid #ddd; font-size: 14px; color: #444; } QPushButton:hover { border: 1.5px solid #4285F4; }")
+            btn.clicked.connect(lambda checked, u=url: self.parent_browser.load_url_in_current(u))
+            self.grid_layout.addWidget(btn, 0, i)
+
+        add_btn = QPushButton("+")
+        add_btn.setFixedSize(110, 110)
+        add_btn.setStyleSheet(
+            "QPushButton { background: rgba(0,0,0,0.03); border: 2px dashed #ccc; border-radius: 20px; font-size: 24px; color: #888; } QPushButton:hover { border-color: #4285F4; color: #4285F4; }")
+        add_btn.clicked.connect(self.add_custom_shortcut)
+        self.grid_layout.addWidget(add_btn, 0, len(self.shortcuts))
+
+    def add_custom_shortcut(self):
+        name, ok1 = QInputDialog.getText(self, "Add", "Name:")
+        if ok1 and name:
+            url, ok2 = QInputDialog.getText(self, "Add", "URL:")
+            if ok2 and url:
+                if not url.startswith("http"): url = "https://" + url
+                self.shortcuts.append((name, url))
+                with open(SHORTCUTS_FILE, "w") as f:
+                    json.dump(self.shortcuts, f)
+                self.refresh_shortcuts()
+
+    def load_shortcuts(self):
+        if os.path.exists(SHORTCUTS_FILE):
+            try:
+                with open(SHORTCUTS_FILE, "r") as f:
+                    self.shortcuts = json.load(f)
+            except:
+                self.shortcuts = []
 
 
 class AdvancedBrowser(QMainWindow):
@@ -15,346 +116,256 @@ class AdvancedBrowser(QMainWindow):
         super().__init__()
         self.setWindowTitle("LeEu Browser")
         self.setGeometry(100, 100, 1200, 800)
+        self.history_list = []
+        self.bookmarks = []
+        self.blocked_count = 0
+        self.is_dark_mode = False
+        self.incognito = False
 
-        # --- Enable Persistent Local Storage ---
-        self.profile = QWebEngineProfile.defaultProfile()
-        storage_path = os.path.join(os.getcwd(), "LeEu_Data")
-        self.profile.setPersistentStoragePath(storage_path)
-        self.profile.setPersistentCookiesPolicy(QWebEngineProfile.PersistentCookiesPolicy.ForcePersistentCookies)
+        self.privacy_shield = PrivacyShield(self)
+        QWebEngineProfile.defaultProfile().setUrlRequestInterceptor(self.privacy_shield)
 
-        # --- Apply Professional Styling (QSS) ---
-        # Note: We removed the broken QTabBar::close-button styling here!
-        self.setStyleSheet("""
-            QMainWindow {
-                background-color: #FFFFFF;
-            }
-            #tab_container {
-                background-color: #DEE1E6;
-            }
-            QTabBar {
-                background-color: transparent;
-            }
-            QTabBar::tab {
-                background: #DEE1E6;
-                color: #4A4A4A;
-                border-top-left-radius: 8px;
-                border-top-right-radius: 8px;
-                padding: 8px 10px 8px 15px; /* Adjusted padding to fit our new close button */
-                min-width: 120px;
-                max-width: 220px;
-                border: none;
-                margin-right: 2px;
-            }
-            QTabBar::tab:selected {
-                background: #FFFFFF;
-                color: #333333;
-            }
-            QTabBar::tab:hover:!selected {
-                background: #D1D4D8;
-            }
-            #add_tab_btn {
-                background: transparent;
-                border-radius: 14px;
-                font-size: 18px;
-                font-weight: bold;
-                color: #5F6368;
-                padding: 4px;
-                margin-top: 2px;
-                margin-left: 2px;
-            }
-            #add_tab_btn:hover {
-                background: #C4C7CB;
-            }
-            QToolBar {
-                background: #FFFFFF;
-                border-bottom: 1px solid #D1D1D1;
-                padding: 4px 8px;
-                spacing: 8px;
-            }
-            QToolButton {
-                border: none;
-                border-radius: 16px;
-                padding: 6px;
-                font-size: 16px;
-                color: #5F6368;
-            }
-            QToolButton:hover {
-                background-color: #F1F3F4;
-            }
-            QLineEdit {
-                border: 1px solid #DFE1E5;
-                border-radius: 16px;
-                padding: 6px 16px;
-                background: #F1F3F4;
-                font-size: 14px;
-                selection-background-color: #A0C8F0;
-            }
-            QLineEdit:focus {
-                background: #FFFFFF;
-                border: 1px solid #A0C8F0;
-            }
-            QDialog {
-                background-color: #FFFFFF;
-            }
-            QPushButton {
-                background-color: #1A73E8;
-                color: white;
-                border-radius: 4px;
-                padding: 8px;
-                font-weight: bold;
-            }
-            QPushButton:hover {
-                background-color: #1557B0;
-            }
-        """)
+        self.load_data()
+        self.init_ui()
+        self.load_session()
 
-        # --- Main Layout Engine ---
+    def init_ui(self):
+        self.update_style()
         self.central_widget = QWidget()
         self.setCentralWidget(self.central_widget)
         self.main_layout = QVBoxLayout(self.central_widget)
         self.main_layout.setContentsMargins(0, 0, 0, 0)
         self.main_layout.setSpacing(0)
 
-        # --- 1. Tab Bar System ---
+        # Unified Header (Tabs connected to Navbar)
         self.tab_container = QWidget()
         self.tab_container.setObjectName("tab_container")
         self.tab_layout = QHBoxLayout(self.tab_container)
-        self.tab_layout.setContentsMargins(8, 8, 8, 0)
-        self.tab_layout.setSpacing(0)
+        self.tab_layout.setContentsMargins(5, 5, 5, 0)
 
         self.tab_bar = QTabBar()
-        self.tab_bar.setTabsClosable(True)  # Required to create the space for our custom button
-        self.tab_bar.setDrawBase(False)
-        self.tab_bar.setExpanding(False)
+        self.tab_bar.setTabsClosable(True)
         self.tab_bar.setMovable(True)
+        self.tab_bar.tabCloseRequested.connect(self.close_tab)
+        self.tab_bar.tabMoved.connect(self.move_tab_content)
         self.tab_bar.currentChanged.connect(self.current_tab_changed)
-        self.tab_bar.tabMoved.connect(self.tab_moved_handler)
 
-        self.add_tab_btn = QToolButton()
-        self.add_tab_btn.setObjectName("add_tab_btn")
-        self.add_tab_btn.setText("＋")
-        self.add_tab_btn.setFixedSize(28, 28)
-        self.add_tab_btn.clicked.connect(self.add_new_tab_action)
+        self.add_btn = QToolButton()
+        self.add_btn.setText("+")
+        self.add_btn.setStyleSheet("border: none; font-size: 18px;")
+        self.add_btn.clicked.connect(lambda: self.add_new_tab())
 
         self.tab_layout.addWidget(self.tab_bar)
-        self.tab_layout.addWidget(self.add_tab_btn)
+        self.tab_layout.addWidget(self.add_btn)
         self.tab_layout.addStretch()
-
         self.main_layout.addWidget(self.tab_container)
 
-        # --- 2. Minimalist Navigation Bar ---
-        self.navbar = QToolBar("Navigation")
+        # Navbar (Chrome Style)
+        self.navbar = QToolBar()
         self.navbar.setMovable(False)
         self.main_layout.addWidget(self.navbar)
 
-        back_btn = QAction("⟵", self)
-        back_btn.setShortcut(QKeySequence("Alt+Left"))
-        back_btn.triggered.connect(self.go_back)
-        self.navbar.addAction(back_btn)
-
-        forward_btn = QAction("⟶", self)
-        forward_btn.setShortcut(QKeySequence("Alt+Right"))
-        forward_btn.triggered.connect(self.go_forward)
-        self.navbar.addAction(forward_btn)
-
-        reload_btn = QAction("⟳", self)
-        reload_btn.setShortcut(QKeySequence("Ctrl+R"))
-        reload_btn.triggered.connect(self.reload_page)
-        self.navbar.addAction(reload_btn)
-
         self.url_bar = QLineEdit()
-        self.url_bar.setPlaceholderText("Search the web or type a URL")
+        self.url_bar.setPlaceholderText("Search securely...")
         self.url_bar.returnPressed.connect(self.navigate_to_url)
         self.navbar.addWidget(self.url_bar)
 
-        spacer = QWidget()
-        spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        self.navbar.addWidget(spacer)
+        self.incog_act = QAction("🕵️", self)
+        self.incog_act.triggered.connect(self.toggle_incognito)
+        self.navbar.addAction(self.incog_act)
 
-        account_btn = QAction("👤", self)
-        account_btn.triggered.connect(self.show_leeu_account)
-        self.navbar.addAction(account_btn)
+        self.snap_act = QAction("📸", self)
+        self.snap_act.triggered.connect(self.take_snapshot)
+        self.navbar.addAction(self.snap_act)
 
-        # --- 3. Browser Stack ---
+        self.panel_act = QAction("Panel", self)
+        self.panel_act.triggered.connect(self.toggle_side_panel)
+        self.navbar.addAction(self.panel_act)
+
+        # Content Layout
+        self.content_layout = QHBoxLayout()
+        self.main_layout.addLayout(self.content_layout)
         self.stack = QStackedWidget()
-        self.main_layout.addWidget(self.stack)
+        self.content_layout.addWidget(self.stack)
 
-        shortcut_new_tab = QAction(self)
-        shortcut_new_tab.setShortcut(QKeySequence("Ctrl+T"))
-        shortcut_new_tab.triggered.connect(self.add_new_tab_action)
-        self.addAction(shortcut_new_tab)
+        # Side Panel
+        self.side_panel = QFrame()
+        self.side_panel.setFixedWidth(280)
+        self.side_panel.setVisible(False)
+        self.panel_layout = QVBoxLayout(self.side_panel)
+        self.panel_tabs = QTabWidget()
 
-        shortcut_close_tab = QAction(self)
-        shortcut_close_tab.setShortcut(QKeySequence("Ctrl+W"))
-        shortcut_close_tab.triggered.connect(self.close_current_tab)
-        self.addAction(shortcut_close_tab)
+        self.hist_list = QListWidget()
+        self.book_list = QListWidget()
+        self.sec_pane = QWidget()
 
+        self.panel_tabs.addTab(self.hist_list, "History")
+        self.panel_tabs.addTab(self.book_list, "Saved")
+        self.panel_tabs.addTab(self.sec_pane, "Shield")
+
+        sec_layout = QVBoxLayout(self.sec_pane)
+        self.shield_lbl = QLabel("Shield Status")
+        sec_layout.addWidget(self.shield_lbl)
+
+        self.dev_check = QCheckBox("Dev Tools (F12)")
+        self.dev_check.stateChanged.connect(self.toggle_dev)
+        sec_layout.addWidget(self.dev_check)
+
+        color_btn = QPushButton("Change Colors")
+        color_btn.clicked.connect(self.change_theme)
+        sec_layout.addWidget(color_btn)
+        sec_layout.addStretch()
+
+        self.panel_layout.addWidget(self.panel_tabs)
+        self.content_layout.addWidget(self.side_panel)
+
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.customContextMenuRequested.connect(self.show_context_menu)
+
+    def update_style(self):
+        bg = "#202124" if self.is_dark_mode else "#FFFFFF"
+        fg = "#FFFFFF" if self.is_dark_mode else "#495057"
+        self.setStyleSheet(f"""
+            QMainWindow {{ background-color: {bg}; }}
+            #tab_container {{ background-color: #e9ecef; border-bottom: 1px solid #dee2e6; }}
+            QTabBar::tab {{ background: #dee2e6; padding: 8px 15px; border-top-left-radius: 10px; border-top-right-radius: 10px; margin-right: 2px; min-width: 140px; border: none; }}
+            QTabBar::tab:selected {{ background: {bg}; color: #1A73E8; font-weight: bold; border-bottom: 2px solid {bg}; }}
+            QLineEdit {{ border-radius: 12px; padding: 6px; background: #f1f3f4; border: 1px solid transparent; }}
+            QToolBar {{ background: {bg}; border: none; padding-top: 0px; }}
+            QMenu {{ background-color: {bg}; color: {fg}; border: 1px solid #dcdcdc; }}
+        """)
+
+    def toggle_incognito(self):
+        self.incognito = not self.incognito
+        self.show_notification(f"LeEu Private: {'ON' if self.incognito else 'OFF'}")
         self.add_new_tab()
 
-    # --- Feature Logic ---
+    def take_snapshot(self):
+        pixmap = self.stack.currentWidget().grab()
+        path, _ = QFileDialog.getSaveFileName(self, "Save Snapshot", "LeEu_Snap.png", "Images (*.png)")
+        if path: pixmap.save(path)
 
-    def create_custom_close_button(self):
-        """Creates a beautiful, Firefox-style close button for our tabs."""
-        btn = QToolButton()
-        btn.setText("✕")
-        btn.setFixedSize(18, 18)
-        # Style it to look exactly like a modern browser close button
-        btn.setStyleSheet("""
-            QToolButton {
-                background: transparent;
-                border-radius: 9px;
-                color: #5F6368;
-                font-weight: bold;
-                font-size: 10px;
-                margin-top: 2px;
-            }
-            QToolButton:hover {
-                background: #C4C7CB;
-                color: #111111;
-            }
-        """)
-        # Connect the click to our custom handler
-        btn.clicked.connect(lambda _, b=btn: self.handle_custom_close_clicked(b))
-        return btn
+    def toggle_dev(self, state):
+        QWebEngineProfile.defaultProfile().settings().setAttribute(
+            QWebEngineSettings.WebAttribute.DeveloperExtrasEnabled, state == 2)
 
-    def handle_custom_close_clicked(self, btn):
-        """Finds out which tab the clicked close button belongs to and closes it."""
-        for i in range(self.tab_bar.count()):
-            # If this is the button we clicked, close this tab index
-            if self.tab_bar.tabButton(i, QTabBar.ButtonPosition.RightSide) == btn:
-                self.close_tab(i)
-                break
+    def toggle_side_panel(self):
+        self.side_panel.setVisible(not self.side_panel.isVisible())
+        self.shield_lbl.setText(f"LeEu Shield:\nBlocked {self.blocked_count} Items")
+        self.hist_list.clear()
+        for h in self.history_list[::-1][:50]: self.hist_list.addItem(h)
+
+    def show_context_menu(self, pos):
+        menu = QMenu(self)
+        menu.addAction("New LeEu Tab", self.add_new_tab)
+        menu.addAction("Reload", lambda: self.get_current_browser().reload())
+        menu.addSeparator()
+        menu.addAction("Snapshot", self.take_snapshot)
+        menu.exec(QCursor.pos())
+
+    def add_new_tab(self, url=None, label="New Tab"):
+        browser = QWebEngineView() if url and url != "about:blank" else NewTabPage(self)
+        if hasattr(browser, 'page'):
+            browser.titleChanged.connect(lambda t, b=browser: self.tab_bar.setTabText(self.stack.indexOf(b), t[:15]))
+            browser.urlChanged.connect(lambda u, b=browser: self.update_ui(u, b))
+            if url: browser.setUrl(QUrl(url))
+
+        i = self.stack.addWidget(browser)
+        self.tab_bar.addTab(label)
+        self.tab_bar.setCurrentIndex(i)
+
+        fade = QGraphicsOpacityEffect(browser)
+        browser.setGraphicsEffect(fade)
+        anim = QPropertyAnimation(fade, b"opacity")
+        anim.setDuration(400);
+        anim.setStartValue(0);
+        anim.setEndValue(1);
+        anim.start()
+        setattr(browser, "anim_ref", anim)  # Prevent garbage collection
+
+    def update_ui(self, qurl, browser):
+        if browser == self.get_current_browser(): self.url_bar.setText(qurl.toString())
+        if not self.incognito: self.history_list.append(qurl.toString())
+
+    def navigate_to_url(self):
+        t = self.url_bar.text().strip()
+        url = f"https://google.com/search?q={t}" if "." not in t else (t if t.startswith("http") else "https://" + t)
+        curr = self.get_current_browser()
+        if isinstance(curr, NewTabPage):
+            self.load_url_in_current(url)
+        else:
+            curr.setUrl(QUrl(url))
+
+    def load_url_in_current(self, url):
+        nb = QWebEngineView();
+        nb.setUrl(QUrl(url))
+        idx = self.stack.currentIndex()
+        self.stack.removeWidget(self.stack.widget(idx))
+        self.stack.insertWidget(idx, nb)
+        self.stack.setCurrentIndex(idx)
+        nb.titleChanged.connect(lambda t: self.tab_bar.setTabText(idx, t[:15]))
+        nb.urlChanged.connect(lambda u: self.update_ui(u, nb))
+
+    def move_tab_content(self, f, t):
+        w = self.stack.widget(f)
+        self.stack.removeWidget(w);
+        self.stack.insertWidget(t, w);
+        self.stack.setCurrentIndex(t)
+
+    def close_tab(self, i):
+        if self.tab_bar.count() > 1:
+            self.tab_bar.removeTab(i); self.stack.removeWidget(self.stack.widget(i))
+        else:
+            self.close()
+
+    def current_tab_changed(self, i):
+        self.stack.setCurrentIndex(i)
+        if hasattr(self.get_current_browser(), 'url'): self.url_bar.setText(self.get_current_browser().url().toString())
 
     def get_current_browser(self):
         return self.stack.currentWidget()
 
-    def go_back(self):
-        if self.get_current_browser(): self.get_current_browser().back()
+    def change_theme(self):
+        c1 = QColorDialog.getColor();
+        c2 = QColorDialog.getColor()
+        if c1.isValid() and c2.isValid():
+            for i in range(self.stack.count()):
+                if isinstance(self.stack.widget(i), NewTabPage):
+                    self.stack.widget(i).update_background(c1.name(), c2.name())
 
-    def go_forward(self):
-        if self.get_current_browser(): self.get_current_browser().forward()
+    def toggle_dark_mode(self):
+        self.is_dark_mode = not self.is_dark_mode;
+        self.update_style()
 
-    def reload_page(self):
-        if self.get_current_browser(): self.get_current_browser().reload()
+    def show_notification(self, m):
+        n = QLabel(m, self);
+        n.setStyleSheet("background: #1a73e8; color: white; padding: 12px; border-radius: 20px;")
+        n.adjustSize();
+        n.move(self.width() - n.width() - 20, self.height() - n.height() - 30);
+        n.show()
+        QTimer.singleShot(3000, n.close)
 
-    def add_new_tab_action(self):
-        self.add_new_tab()
+    def load_data(self):
+        if os.path.exists(HISTORY_FILE):
+            try:
+                self.history_list = json.load(open(HISTORY_FILE))
+            except:
+                pass
 
-    def add_new_tab(self, url=None, label="New Tab"):
-        browser = QWebEngineView()
+    def load_session(self):
+        if os.path.exists(SESSION_FILE):
+            try:
+                for u in json.load(open(SESSION_FILE)): self.add_new_tab(u)
+            except:
+                pass
+        if self.tab_bar.count() == 0: self.add_new_tab()
 
-        if url:
-            browser.setUrl(QUrl(url))
-        else:
-            custom_new_tab_html = """
-            <html>
-            <body style="margin:0; padding:0; background: url('https://images.unsplash.com/photo-1472214103451-9374bd1c798e?q=80&w=1600&auto=format&fit=crop') no-repeat center center fixed; background-size: cover; display: flex; flex-direction: column; justify-content: center; align-items: center; height: 100vh; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;">
-                <h1 style="color: white; font-size: 84px; font-weight: bold; text-shadow: 0px 4px 12px rgba(0,0,0,0.6); margin-bottom: 5px; letter-spacing: 2px;">LeEu</h1>
-                <h3 style="color: white; font-weight: 400; font-size: 20px; text-shadow: 0px 2px 8px rgba(0,0,0,0.6);">Where will you go today?</h3>
-            </body>
-            </html>
-            """
-            browser.setHtml(custom_new_tab_html)
-
-        i = self.stack.addWidget(browser)
-        self.tab_bar.addTab(label)
-
-        # INJECT OUR CUSTOM CLOSE BUTTON HERE
-        self.tab_bar.setTabButton(i, QTabBar.ButtonPosition.RightSide, self.create_custom_close_button())
-
-        self.tab_bar.setCurrentIndex(i)
-
-        browser.urlChanged.connect(lambda qurl, b=browser: self.update_url_bar(qurl, b))
-        browser.loadFinished.connect(lambda _, b=browser: self.update_tab_title(b))
-
-        self.url_bar.setFocus()
-
-    def close_tab(self, index):
-        if self.tab_bar.count() < 2:
-            return
-
-        widget = self.stack.widget(index)
-        self.stack.removeWidget(widget)
-        widget.deleteLater()
-
-        self.tab_bar.removeTab(index)
-
-    def close_current_tab(self):
-        self.close_tab(self.tab_bar.currentIndex())
-
-    def tab_moved_handler(self, from_index, to_index):
-        widget = self.stack.widget(from_index)
-        self.stack.removeWidget(widget)
-        self.stack.insertWidget(to_index, widget)
-
-    def navigate_to_url(self):
-        text = self.url_bar.text().strip()
-        if not text:
-            return
-
-        if "." in text and " " not in text:
-            if not text.startswith("http"):
-                text = "https://" + text
-            self.get_current_browser().setUrl(QUrl(text))
-        else:
-            url = f"https://www.google.com/search?q={text}"
-            self.get_current_browser().setUrl(QUrl(url))
-
-    def update_url_bar(self, q, browser=None):
-        if browser == self.get_current_browser():
-            url_str = q.toString()
-            if url_str.startswith("data:") or url_str == "about:blank":
-                self.url_bar.clear()
-            else:
-                self.url_bar.setText(url_str)
-
-    def update_tab_title(self, browser):
-        index = self.stack.indexOf(browser)
-        if index != -1:
-            title = browser.page().title()
-            if not title:
-                title = "New Tab"
-            elif len(title) > 20:
-                title = title[:20] + "..."
-            self.tab_bar.setTabText(index, title)
-
-    def current_tab_changed(self, i):
-        self.stack.setCurrentIndex(i)
-        if self.get_current_browser():
-            qurl = self.get_current_browser().url()
-            self.update_url_bar(qurl, self.get_current_browser())
-
-    def show_leeu_account(self):
-        dialog = QDialog(self)
-        dialog.setWindowTitle("LeEu Account")
-        dialog.setFixedSize(300, 250)
-
-        layout = QVBoxLayout()
-
-        title = QLabel("<h2>Sign in to LeEu</h2>")
-        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        layout.addWidget(title)
-
-        subtitle = QLabel("Sync your bookmarks and passwords securely.")
-        subtitle.setWordWrap(True)
-        subtitle.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        layout.addWidget(subtitle)
-
-        user_input = QLineEdit()
-        user_input.setPlaceholderText("LeEu Username")
-        layout.addWidget(user_input)
-
-        pass_input = QLineEdit()
-        pass_input.setPlaceholderText("Password")
-        pass_input.setEchoMode(QLineEdit.EchoMode.Password)
-        layout.addWidget(pass_input)
-
-        login_btn = QPushButton("Sign In")
-        login_btn.clicked.connect(dialog.accept)
-        layout.addWidget(login_btn)
-
-        dialog.setLayout(layout)
-        dialog.exec()
+    def closeEvent(self, e):
+        if not self.incognito:
+            json.dump([self.stack.widget(i).url().toString() for i in range(self.stack.count()) if
+                       hasattr(self.stack.widget(i), 'url')], open(SESSION_FILE, "w"))
+            json.dump(self.history_list[-200:], open(HISTORY_FILE, "w"))
+        e.accept()
 
 
 if __name__ == "__main__":
